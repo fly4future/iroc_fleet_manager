@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <numeric>
+#include <set>
 #include <tuple>
 
 namespace iroc_fleet_manager
@@ -251,6 +252,12 @@ void IROCFleetManager::initialize() {
              std::shared_ptr<iroc_fleet_manager::srv::UploadFleetMissionSrv::Response> response) { return uploadFleetMissionCallback(request, response); },
       rclcpp::SystemDefaultsQoS(), cbkgrp_ss_);
 
+  ss_unload_fleet_mission_ = mrs_lib::ServiceServerHandler<iroc_fleet_manager::srv::UnloadFleetMissionSrv>(
+      node_, "~/unload_fleet_mission_svc_out",
+      [this](std::shared_ptr<iroc_fleet_manager::srv::UnloadFleetMissionSrv::Request>  request,
+             std::shared_ptr<iroc_fleet_manager::srv::UnloadFleetMissionSrv::Response> response) { return unloadFleetMissionCallback(request, response); },
+      rclcpp::SystemDefaultsQoS(), cbkgrp_ss_);
+
   // // | ------------------ action server methods ----------------- |
 
   action_server_ptr_ = rclcpp_action::create_server<Mission>(
@@ -291,21 +298,23 @@ void IROCFleetManager::timerMain() {
   std::scoped_lock lock(action_server_mutex_);
   bool             all_success     = false;
   bool             got_all_results = false;
-  bool             any_failure     = false;
+  std::string      failure_details;
   {
     {
       std::scoped_lock lock(fleet_mission_handlers_.mtx);
       // Check if any missions aborted early
-      any_failure = std::any_of(fleet_mission_handlers_.handlers.begin(), fleet_mission_handlers_.handlers.end(),
-                                [](const auto &handler) { return handler.got_result && !handler.current_result.robot_result.success; });
+      for (const auto &handler : fleet_mission_handlers_.handlers) {
+        if (handler.got_result && !handler.current_result.robot_result.success) {
+          failure_details += (failure_details.empty() ? "" : "; ") + handler.robot_name + ": " + handler.current_result.robot_result.message;
+        }
+      }
     }
 
-    if (any_failure) {
-      RCLCPP_WARN(node_->get_logger(), " Early failure detected, not all robots finished "
-                                       "successfully, aborting mission.");
+    if (!failure_details.empty()) {
+      RCLCPP_WARN(node_->get_logger(), " Early failure detected, not all robots finished successfully, aborting mission (%s).", failure_details.c_str());
       auto result           = std::make_shared<Mission::Result>();
       result->success       = false;
-      result->message       = "Early failure detected, aborting mission.";
+      result->message       = "Mission aborted, failure reported by robot(s): " + failure_details;
       result->robot_results = getRobotResults();
       current_goal_handle_->abort(result);
       updateFleetState(fleet_mission_state_t::IDLE);
@@ -329,7 +338,7 @@ void IROCFleetManager::timerMain() {
         RCLCPP_WARN(node_->get_logger(), " Not all robots finished successfully, finishing mission.");
         auto result           = std::make_shared<Mission::Result>();
         result->success       = false;
-        result->message       = "Early failure detected, aborting mission.";
+        result->message       = "Mission aborted, not all robots finished successfully: " + failure_details;
         result->robot_results = getRobotResults();
         current_goal_handle_->abort(result);
         updateFleetState(fleet_mission_state_t::IDLE);
@@ -436,7 +445,7 @@ bool IROCFleetManager::changeFleetMissionStateCallback(const std::shared_ptr<iro
 
   RCLCPP_INFO(node_->get_logger(), " Received a fleet mission state change request (type=%u).", request->type);
 
-  if (current_goal_handle_->is_active()) {
+  if (current_goal_handle_ && current_goal_handle_->is_active()) {
     switch (request->type) {
       case Req::TYPE_START: {
         updateFleetState(fleet_mission_state_t::EXECUTING);
@@ -544,7 +553,7 @@ bool IROCFleetManager::changeRobotMissionStateCallback(const std::shared_ptr<iro
   }
 
   bool success = true;
-  if (current_goal_handle_->is_active()) {
+  if (current_goal_handle_ && current_goal_handle_->is_active()) {
     switch (request->type) {
       case Req::TYPE_START: {
         RCLCPP_INFO(node_->get_logger(), " Calling mission activation for robot '%s'.", request->robot_name.c_str());
@@ -830,7 +839,7 @@ bool IROCFleetManager::getMissionData([[maybe_unused]] const std::shared_ptr<iro
 
   {
     const auto state = fleet_state_.load();
-    if (state != fleet_mission_state_t::EXECUTING && state != fleet_mission_state_t::PAUSED) {
+    if (state != fleet_mission_state_t::EXECUTING && state != fleet_mission_state_t::PAUSED && state != fleet_mission_state_t::STAGED) {
       response->success = false;
       response->message = "No active mission.";
       return true;
@@ -1092,7 +1101,7 @@ void IROCFleetManager::actionPublishFeedback() {
     for (const auto &rh : fleet_mission_handlers_.handlers)
       robot_feedbacks.emplace_back(rh.current_feedback.robot_feedback);
 
-    if (current_goal_handle_->is_active()) {
+    if (current_goal_handle_ && current_goal_handle_->is_active()) {
       auto action_server_feedback = processAggregatedFeedbackInfo(robot_feedbacks);
       current_goal_handle_->publish_feedback(action_server_feedback);
     }
@@ -1107,7 +1116,6 @@ void IROCFleetManager::actionPublishFeedback() {
  * ongoing mission -- the mission for that robot is aborted.
  *
  */
-
 
 std::vector<iroc_mission_handler::msg::MissionResult> IROCFleetManager::getRobotResults() {
   // Get the robot results
@@ -1374,8 +1382,10 @@ std::map<std::string, result_t> IROCFleetManager::uploadRobotMissions(const std:
   return robot_results;
 }
 
-void IROCFleetManager::rollbackUpload(const std::vector<std::string> &succeeded_robots) {
+std::map<std::string, result_t> IROCFleetManager::rollbackUpload(const std::vector<std::string> &succeeded_robots) {
   std::scoped_lock lck(fleet_mission_handlers_.mtx);
+
+  std::map<std::string, result_t> rollback_results;
 
   for (const auto &robot_name : succeeded_robots) {
     auto *h = findRobotHandler(robot_name, fleet_mission_handlers_);
@@ -1388,11 +1398,14 @@ void IROCFleetManager::rollbackUpload(const std::vector<std::string> &succeeded_
     const auto resp     = callService<iroc_mission_handler::srv::UnloadMissionSrv>(h->sc_unload_mission, req);
     h->is_upload_staged = false;
 
+    rollback_results[robot_name] = resp;
+
     if (!resp.success) {
       // TODO consider retrying or marking the robot as needing manual intervention for cleanup
-      RCLCPP_WARN(node_->get_logger(), " Rollback failed for robot '%s': %s", robot_name.c_str(), resp.message.c_str());
+      RCLCPP_ERROR(node_->get_logger(), " Rollback failed for robot '%s': %s", robot_name.c_str(), resp.message.c_str());
     }
   }
+  return rollback_results;
 }
 
 bool IROCFleetManager::uploadFleetMissionCallback(const std::shared_ptr<iroc_fleet_manager::srv::UploadFleetMissionSrv::Request>  &request,
@@ -1471,6 +1484,75 @@ bool IROCFleetManager::uploadFleetMissionCallback(const std::shared_ptr<iroc_fle
   return true;
 }
 
+bool IROCFleetManager::unloadFleetMissionCallback(const std::shared_ptr<iroc_fleet_manager::srv::UnloadFleetMissionSrv::Request> & /*request*/,
+                                                  const std::shared_ptr<iroc_fleet_manager::srv::UnloadFleetMissionSrv::Response> &response) {
+  RCLCPP_INFO(node_->get_logger(), " Received unload fleet mission request.");
+
+  {
+    const auto state = fleet_state_.load();
+    if (state == fleet_mission_state_t::EXECUTING || state == fleet_mission_state_t::PAUSED) {
+      response->success = false;
+      response->message = "Fleet mission is executing, cannot unload";
+      RCLCPP_WARN(node_->get_logger(), " Unload rejected: %s", response->message.c_str());
+      return true;
+    }
+
+    if (state != fleet_mission_state_t::STAGED) {
+      response->success = false;
+      response->message = "No staged mission to unload";
+      RCLCPP_WARN(node_->get_logger(), " Unload rejected: %s", response->message.c_str());
+      return true;
+    }
+  }
+
+  std::vector<std::string> robots_to_unload;
+  robots_to_unload.reserve(staged_mission_robots_.size());
+  {
+    std::scoped_lock lk(staged_mission_mtx_);
+    for (const auto &robot_goal : staged_mission_robots_) {
+      robots_to_unload.push_back(robot_goal.name);
+    }
+  }
+  auto rollback_results = rollbackUpload(robots_to_unload);
+
+  std::vector<iroc_mission_handler::msg::MissionResult> robot_results_msg;
+  for (const auto &[name, res] : rollback_results) {
+    iroc_mission_handler::msg::MissionResult mission_result;
+    mission_result.name    = name;
+    mission_result.success = res.success;
+    mission_result.message = res.message;
+    robot_results_msg.emplace_back(mission_result);
+  }
+  response->robot_results = robot_results_msg;
+
+  if (std::all_of(rollback_results.begin(), rollback_results.end(), [](const auto &pair) { return pair.second.success; })) {
+    {
+      std::scoped_lock lk(staged_mission_mtx_);
+      staged_mission_robots_.clear();
+      staged_mission_uuid_.clear();
+    }
+    updateFleetState(fleet_mission_state_t::IDLE);
+
+    response->success = true;
+    response->message = "Mission unloaded from all robots successfully";
+    RCLCPP_INFO(node_->get_logger(), " ission unloaded successfully from all robots.");
+  } else {
+    std::scoped_lock lk(staged_mission_mtx_);
+    for (const auto &[name, _] : rollback_results) {
+      auto it = std::find_if(staged_mission_robots_.begin(), staged_mission_robots_.end(), [&name](const auto &robot_goal) { return robot_goal.name == name; });
+      if (it != staged_mission_robots_.end()) {
+        staged_mission_robots_.erase(it);
+      }
+    }
+
+    response->success = false;
+    response->message = "Mission unload failed on one or more robots";
+    RCLCPP_WARN(node_->get_logger(), "Unload failed on one or more robots.");
+  }
+
+  return true;
+}
+
 /*!
  * Aggregates the feedback status message from the robots feedback.
  *
@@ -1517,32 +1599,52 @@ IROCFleetManager::processAggregatedFeedbackInfo(const std::vector<iroc_mission_h
  */
 
 std::tuple<std::string, std::string> IROCFleetManager::processFeedbackMsg() const {
+  using RobotMissionInfo = iroc_fleet_manager::msg::WaypointMissionInfo;
 
-  auto all_loaded = std::all_of(fleet_mission_handlers_.handlers.begin(), fleet_mission_handlers_.handlers.end(),
-                                [](const auto &handler) { return handler.current_feedback.robot_feedback.message == "MISSION_LOADED"; });
+  // Robot mission equivalent states for the general mission state
+  static const std::set<std::string> loaded_states    = {"", "MISSION_LOADED"};
+  static const std::set<std::string> executing_states = {"TAKEOFF", "EXECUTING", "EXECUTING_SUBTASK"};
+  static const std::set<std::string> finishing_states = {"FINISHED", "RTH", "LAND"};
+  static const std::set<std::string> paused_states    = {"PAUSED", "PAUSED_DUE_TO_RC_MODE"};
 
-  if (all_loaded)
-    return std::make_tuple("All missions loaded", iroc_fleet_manager::msg::WaypointMissionInfo::STATE_TRAJECTORIES_LOADED);
+  size_t n_loaded = 0, n_executing = 0, n_finishing = 0, n_paused = 0, n_idle = 0, n_unknown = 0;
+  for (const auto &handler : fleet_mission_handlers_.handlers) {
+    const auto &msg = handler.current_feedback.robot_feedback.message;
+    if (loaded_states.count(msg)) {
+      n_loaded++;
+    } else if (executing_states.count(msg)) {
+      n_executing++;
+    } else if (finishing_states.count(msg)) {
+      n_finishing++;
+    } else if (paused_states.count(msg)) {
+      n_paused++;
+    } else if (msg == "IDLE") {
+      n_idle++;
+    } else {
+      n_unknown++;
+    }
+  }
+  const size_t n_robots = fleet_mission_handlers_.handlers.size();
 
-  auto all_executing = std::all_of(fleet_mission_handlers_.handlers.begin(), fleet_mission_handlers_.handlers.end(),
-                                   [](const auto &handler) { return handler.current_feedback.robot_feedback.message == "EXECUTING"; });
+  if (n_idle > 0)
+    return std::make_tuple("One robot is idle, check mission_manager", RobotMissionInfo::STATE_ERROR);
 
-  if (all_executing)
-    return std::make_tuple("Robots executing mission", iroc_fleet_manager::msg::WaypointMissionInfo::STATE_EXECUTING);
+  if (n_unknown > 0)
+    return std::make_tuple("Not defined message", RobotMissionInfo::STATE_INVALID);
 
-  auto all_paused = std::all_of(fleet_mission_handlers_.handlers.begin(), fleet_mission_handlers_.handlers.end(),
-                                [](const auto &handler) { return handler.current_feedback.robot_feedback.message == "PAUSED"; });
+  if (n_loaded == n_robots)
+    return std::make_tuple("All missions loaded", RobotMissionInfo::STATE_TRAJECTORIES_LOADED);
 
-  if (all_paused)
-    return std::make_tuple("All robots paused", iroc_fleet_manager::msg::WaypointMissionInfo::STATE_PAUSED);
+  if (n_paused == n_robots)
+    return std::make_tuple("All robots paused", RobotMissionInfo::STATE_PAUSED);
 
-  auto any_idle = std::any_of(fleet_mission_handlers_.handlers.begin(), fleet_mission_handlers_.handlers.end(),
-                              [](const auto &handler) { return handler.current_feedback.robot_feedback.message == "IDLE"; });
+  if (n_finishing == n_robots)
+    return std::make_tuple("Robots finishing the mission", RobotMissionInfo::STATE_EXECUTING);
 
-  if (any_idle)
-    return std::make_tuple("One robot is idle, check mission_manager", iroc_fleet_manager::msg::WaypointMissionInfo::STATE_ERROR);
+  if (n_paused > 0 && n_executing == 0)
+    return std::make_tuple("Robots paused", RobotMissionInfo::STATE_PAUSED);
 
-  return std::make_tuple("Not defined message", iroc_fleet_manager::msg::WaypointMissionInfo::STATE_INVALID);
+  return std::make_tuple("Robots executing mission", RobotMissionInfo::STATE_EXECUTING);
 }
 
 /*!
