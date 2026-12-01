@@ -481,7 +481,7 @@ public:
   double min_vertical_distance;
   double drone_height;  // this variable has value of sweeping height if TPG is not going above height restricted no-fly-zone. If it is going above hr no-fly zone, then it has value of the height the drone needs to travel
 
-  TransitPathGroup(int drone_idx, double min_horizontal_distance, double min_vertical_distance) : drone_idx(drone_idx), min_horizontal_distance(min_horizontal_distance), min_vertical_distance(min_vertical_distance) {
+  TransitPathGroup(int drone_idx, double min_horizontal_distance, double min_vertical_distance) : drone_idx(drone_idx), min_horizontal_distance(min_horizontal_distance), min_vertical_distance(min_vertical_distance), drone_height(std::numeric_limits<double>::lowest()) {
   }
 
   // transit_path_group should be read only for user
@@ -489,12 +489,16 @@ public:
     return transit_path_group;
   }
 
+  // Can be called for every transit path added to the group; the group keeps the highest required height,
+  // so a height raised above a height restricted no-fly zone is never lowered by a later (or earlier) point at transit height
   void setHeight(double height, double sweeping_height, double transit_height) {
+    double required_height;
     if (height == transit_height) {
-      drone_height = sweeping_height;
+      required_height = sweeping_height;
     } else {
-      drone_height = height + min_vertical_distance;
+      required_height = height + min_vertical_distance;
     }
+    drone_height = std::max(drone_height, required_height);
   }
 
   void writeTransitPathHeights(double height) {
@@ -878,12 +882,17 @@ CoveragePlanner::coverage_paths_t CoveragePlanner::getCoveragePaths(const iroc_f
 
         // Checking if the current TransitPath (composed of current_point and prev_point) connects to the last added TransitPath.
         // If it does, the last TransitPathGroup is extended. If not, a new TransitPathGroup is created.
+        // The height of a transit path is given by the higher of its two points. On the path from the drone's start,
+        // the start point carries the height above HR no-fly zones and the next point (descent above the sweep) only the
+        // generic transit height, so taking just the current point dropped the transit below the HR no-fly zone.
+        const double segment_height = std::max(coverage_paths.at(i).at(j-1).reference.position.z, coverage_paths.at(i).at(j).reference.position.z);
         if (!tpgs.transit_path_groups.empty() && tpgs.transit_path_groups.back()->drone_idx == i && tpgs.transit_path_groups.back()->get().back()->x2 == prev_point.x && tpgs.transit_path_groups.back()->get().back()->y2 == prev_point.y) {
           tpgs.transit_path_groups.back()->addTransitPath(prev_point.x, prev_point.y, current_point.x, current_point.y, &coverage_paths.at(i).at(j-1).reference.position.z, &coverage_paths.at(i).at(j).reference.position.z);
+          tpgs.transit_path_groups.back()->setHeight(segment_height, sweeping_height, transit_path_height);
         } else {
           std::unique_ptr<TransitPathGroup> tpg(new TransitPathGroup(i, min_horizontal_distances_tmp.at(i), min_vertical_distances_tmp.at(i)));
           tpg->addTransitPath(prev_point.x, prev_point.y, current_point.x, current_point.y, &coverage_paths.at(i).at(j-1).reference.position.z, &coverage_paths.at(i).at(j).reference.position.z);
-          tpg->setHeight(coverage_paths.at(i).at(j).reference.position.z, sweeping_height, transit_path_height);
+          tpg->setHeight(segment_height, sweeping_height, transit_path_height);
           tpgs.transit_path_groups.push_back(std::move(tpg));
         }
       }
